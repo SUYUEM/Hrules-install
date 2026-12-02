@@ -3,6 +3,7 @@ set -u
 umask 077
 
 app=/usr/local/lib/hrules-six/hrules-six.py
+embedded_backend_digest=094f1d01808033116c55b3fc123e19e0a5353f908b2702ca1b520859fcd3d998
 manager=/usr/local/sbin/hrules-six
 state=/var/lib/hrules-six/state.json
 landing_state=/var/lib/hrules-six/landing/state.json
@@ -63,11 +64,18 @@ backend_ready() {
     fi
 }
 
+installed_backend_matches() {
+    [[ -n ${embedded_backend_digest:-} && -f $app && ! -L $app ]] || return 1
+    local digest
+    digest=$(sha256sum -- "$app" 2>/dev/null) || return 1
+    [[ ${digest%% *} == "$embedded_backend_digest" ]]
+}
+
 traffic_ready() {
     backend_ready || return 1
     local help
-    if [[ -f $timer_file ]] && help=$(python3 "$app" --help 2>/dev/null) &&
-        [[ $help == *',quota,'* && $help == *',traffic-interval,'* ]]; then
+    if [[ -f $timer_file ]] && { installed_backend_matches ||
+        { help=$(python3 "$app" --help 2>/dev/null) && [[ $help == *',quota,'* && $help == *',traffic-interval,'* ]]; }; }; then
         return 0
     fi
     printf '\n%s\n' '当前 VPS 仍在使用旧版服务程序。' \
@@ -82,7 +90,7 @@ run_backend() {
         outbound|nodes)
             backend_ready || return 1
             local help command=$1
-            if ! help=$(python3 "$app" --help 2>/dev/null) || [[ $help != *",$command,"* ]]; then
+            if ! installed_backend_matches && { ! help=$(python3 "$app" --help 2>/dev/null) || [[ $help != *",$command,"* ]]; }; then
                 menu_message '当前 VPS 的服务程序需更新。请返回菜单选择 1. 安装 / 更新协议服务。' "${warning:-}" >&2
                 return 1
             fi
@@ -169,13 +177,16 @@ ensure_manager() {
 }
 
 run_installer() {
-    local action=$1
+    local action=$1 rc=0
     shift
-    extract_backend || return 1
-    local rc=0
-    python3 "$incoming" "$action" "$@" || rc=$?
-    cleanup
-    incoming=
+    if [[ $self -ef $manager ]] && command -v python3 >/dev/null 2>&1 && installed_backend_matches; then
+        python3 "$app" "$action" "$@" || rc=$?
+    else
+        extract_backend || return 1
+        python3 "$incoming" "$action" "$@" || rc=$?
+        cleanup
+        incoming=
+    fi
     if (( rc == 3 )) && [[ $action == install ]]; then
         return 0
     fi
@@ -355,7 +366,7 @@ valid_shortcut() {
 }
 
 shortcut_script() {
-    printf '#!/usr/bin/env bash\nexec %q "$@"\n' "$manager"
+    printf "$@" '#!/usr/bin/env bash\nexec %q "$@"\n' "$manager"
 }
 
 shortcut_taken() {
@@ -363,12 +374,17 @@ shortcut_taken() {
 }
 
 get_shortcut() {
-    local key
+    local key expected launcher=
     [[ -f $shortcut_record ]] || return 0
     IFS= read -r key < "$shortcut_record" || return 0
     valid_shortcut "$key" || return 0
     [[ -f $shortcut_dir/$key && ! -L $shortcut_dir/$key ]] || return 0
-    cmp -s -- "$shortcut_dir/$key" <(shortcut_script) || return 0
+    shortcut_script -v expected
+    # A complete launcher ends at EOF. Reject NULs and data after the expected content.
+    if IFS= read -r -d '' -n "$(( ${#expected} + 1 ))" launcher < "$shortcut_dir/$key" ||
+        [[ $launcher != "$expected" ]]; then
+        return 0
+    fi
     printf '%s\n' "$key"
 }
 
@@ -678,12 +694,11 @@ guided_system_security() {
 }
 
 draw_menu() {
-    local key notice
+    local key notice=${1:-}
     key=$(get_shortcut)
     menu_title 'Hrules  协议服务管理'
     printf '  快捷启动    %s%s%s\n' "$accent" "${key:-hrules-six}" "$plain"
-    if [[ -s ${state%/*}/github-update-status.json ]] &&
-        notice=$(run_installer update --update-action notice 2>/dev/null) && [[ -n $notice ]]; then
+    if [[ -n $notice ]]; then
         printf '  %s%s%s\n' "$title_color" "$notice" "$plain"
     fi
     if [[ -z $key && ! -e $shortcut_record && ! -L $shortcut_record ]] && shortcut_taken m; then
@@ -726,12 +741,27 @@ draw_menu() {
 
 menu() {
     initialize_menu_shortcut
-    local choice
+    local choice status previous_status= notice= notice_file=${state%/*}/github-update-status.json
+    local manager_newer previous_manager_newer=
     while true; do
+        status=
+        manager_newer=
+        if [[ -s $notice_file ]]; then
+            { status=$(<"$notice_file"); } 2>/dev/null || status=
+            [[ $manager -nt $notice_file ]] && manager_newer=1
+        fi
+        if [[ $status != "$previous_status" || $manager_newer != "$previous_manager_newer" ]]; then
+            previous_status=$status
+            previous_manager_newer=$manager_newer
+            notice=
+            if [[ -n $status ]]; then
+                notice=$(run_installer update --update-action notice 2>/dev/null) || notice=
+            fi
+        fi
         if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
             printf '\033[H\033[2J'
         fi
-        draw_menu
+        draw_menu "$notice"
         menu_prompt '请选择 [0–24、88]' choice || return 0
         printf '\n'
         case $choice in
